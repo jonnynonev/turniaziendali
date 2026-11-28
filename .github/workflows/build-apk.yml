@@ -40,8 +40,20 @@ jobs:
           
       - name: Generate Debug Keystore SHA-1
         run: |
-          keytool -list -v \
-            -alias androiddebugkey \
+          mkdir -p "$HOME/.android"
+
+          keytool -genkeypair \
+            -v \
             -keystore "$HOME/.android/debug.keystore" \
             -storepass android \
-            -keypass android
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          keytool -list -v \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android \
+            -alias androiddebugkey
