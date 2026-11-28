@@ -37,3 +37,10 @@ jobs:
           name: TurniSecurpol-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - name: Generate Debug Keystore SHA-1
+        run: |
+          keytool -list -v \
+            -alias androiddebugkey \
+            -keystore "$HOME/.android/debug.keystore" \
+            -storepass android \
+            -keypass android
