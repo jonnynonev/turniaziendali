@@ -1,0 +1,33 @@
+name: Crea chiave permanente
+
+on:
+  workflow_dispatch:
+
+jobs:
+  genera:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Genera keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore turni-release.jks \
+            -storepass "${{ secrets.KEYSTORE_PASSWORD }}" \
+            -keypass "${{ secrets.KEYSTORE_PASSWORD }}" \
+            -alias turni \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Turni, OU=App, O=Turni, L=Napoli, ST=Campania, C=IT"
+
+      - name: Calcola SHA-1
+        run: |
+          keytool -list -v \
+            -keystore turni-release.jks \
+            -storepass "${{ secrets.KEYSTORE_PASSWORD }}" \
+            -alias turni
+
+      - name: Salva chiave
+        uses: actions/upload-artifact@v4
+        with:
+          name: chiave-firma
+          path: turni-release.jks
