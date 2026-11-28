@@ -25,11 +25,12 @@ android {
         jvmTarget = "17"
     }
 
-    packaging {
-        resources {
-            excludes += "/META-INF/{AL2.0,LGPL2.1}"
-            excludes += "META-INF/DEPENDENCIES"
-        }
+packaging {
+    resources {
+        excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        excludes += "META-INF/DEPENDENCIES"
+        excludes += "META-INF/INDEX.LIST"
+        excludes += "META-INF/io.netty.versions.properties"
     }
 }
 
