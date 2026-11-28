@@ -12,8 +12,8 @@ android {
         applicationId = "it.turnisecurpol.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "1.0"
     }
 
     compileOptions {
@@ -24,6 +24,13 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "META-INF/DEPENDENCIES"
+        }
+    }
 }
 
 dependencies {
@@ -33,7 +40,17 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    
-    // Libreria per l'estrazione e il parsing reale dei PDF Android
-    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+
+    // Autenticazione Google OAuth & Gmail API
+    implementation("com.google.android.gms:play-services-auth:21.2.0")
+    implementation("com.google.api-client:google-api-client-android:2.6.0") {
+        exclude(group = "org.apache.httpcomponents")
+    }
+    implementation("com.google.apis:google-api-services-gmail:v1-rev20240520-2.0.0") {
+        exclude(group = "org.apache.httpcomponents")
+    }
+    implementation("com.google.http-client:google-http-client-gson:1.44.1")
+
+    // Coroutines per chiamate di rete in background
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
