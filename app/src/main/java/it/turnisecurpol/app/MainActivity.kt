@@ -8,20 +8,15 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
@@ -32,8 +27,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.tomroush.pdfbox.android.PDFBoxResourceLoader
+import com.tomroush.pdfbox.pdmodel.PDDocument
+import com.tomroush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -138,6 +138,7 @@ data class HistoryEntry(val timestamp: String, val description: String)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PDFBoxResourceLoader.init(applicationContext)
         setContent { TurniSecurpolApp(applicationContext) }
     }
 }
@@ -185,23 +186,22 @@ fun TurniSecurpolApp(context: Context) {
 
     val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         uri?.let {
-            val contentResolver = context.contentResolver
-            val fileName = uri.lastPathSegment ?: "turno_importato.pdf"
+            val fileName = getFileName(context, uri) ?: "turno_${System.currentTimeMillis()}.pdf"
             try {
-                val inputStream: InputStream? = contentResolver.openInputStream(uri)
-                val text = inputStream?.bufferedReader()?.use { it.readText() } ?: ""
-                val parsedShifts = parseTextOrPdf(text, fileName)
+                val extractedText = extractTextFromUri(context, uri)
+                savePdfLocally(context, uri, fileName)
+                val parsedShifts = parseTextOrPdf(extractedText, fileName)
                 if (parsedShifts.isNotEmpty()) {
                     val map = shifts.associateBy { it.date }.toMutableMap()
                     parsedShifts.forEach { map[it.date] = it }
                     saveAllShifts(map.values.sortedBy { it.date })
-                    addHistory("Importato PDF ${fileName}:${parsedShifts.size} turni caricati.")
-                    Toast.makeText(context, "Importati ${parsedShifts.size} turni da PDF", Toast.LENGTH_LONG).show()
+                    addHistory("Importato PDF ${fileName}: ${parsedShifts.size} turni caricati.")
+                    Toast.makeText(context, "Importati ${parsedShifts.size} turni e archiviato PDF", Toast.LENGTH_LONG).show()
                 } else {
-                    Toast.makeText(context, "Nessun turno riconosciuto nel testo/PDF selezionato", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "Nessun turno estratto dal PDF selezionato", Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
-                Toast.makeText(context, "Errore nella lettura del file: ${e.message}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Errore nella lettura del PDF: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -329,12 +329,12 @@ fun TurniSecurpolApp(context: Context) {
                         Divider()
                         Text("Strumenti & Importazione Manuale PDF", style = MaterialTheme.typography.titleMedium)
                         Button(
-                            onClick = { filePickerLauncher.launch("*/*") },
+                            onClick = { filePickerLauncher.launch("application/pdf") },
                             colors = ButtonDefaults.buttonColors(containerColor = Navy)
                         ) {
                             Icon(Icons.Default.UploadFile, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Carica File PDF / Testo Turni")
+                            Text("Carica File PDF Turni")
                         }
                     }
                 }
@@ -369,7 +369,7 @@ fun TurniSecurpolApp(context: Context) {
 
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("Turni Registrati", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            OutlinedButton(onClick = { filePickerLauncher.launch("*/*") }) {
+                            OutlinedButton(onClick = { filePickerLauncher.launch("application/pdf") }) {
                                 Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Importa PDF", fontSize = 12.sp)
@@ -415,7 +415,7 @@ fun TurniSecurpolApp(context: Context) {
                                                 Text("TURNO DI RIPOSO", color = Teal, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp))
                                             } else {
                                                 shift.segments.forEach { seg ->
-                                                    Text("• ${seg.start} –${seg.end} | ${seg.role} (${seg.location})", style = MaterialTheme.typography.bodyMedium)
+                                                    Text("• ${seg.start} – ${seg.end} | ${seg.role} (${seg.location})", style = MaterialTheme.typography.bodyMedium)
                                                 }
                                                 Spacer(Modifier.height(4.dp))
                                                 Text(
@@ -430,7 +430,7 @@ fun TurniSecurpolApp(context: Context) {
                                             }
 
                                             shift.pdfName?.let {
-                                                Text("Origine: $it", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                                                Text("Archiviato in locale: $it", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
                                             }
                                         }
                                     }
@@ -451,7 +451,7 @@ fun TurniSecurpolApp(context: Context) {
                         map[updatedShift.date] = updatedShift
                         saveAllShifts(map.values.sortedBy { it.date })
                         val action = if (isNewShiftDialog) "Aggiunto" else "Modificato"
-                        addHistory("$action turno del${updatedShift.date}")
+                        addHistory("$action turno del ${updatedShift.date}")
                         showEditDialog = null
                     },
                     onDelete = { dateToDelete ->
@@ -543,6 +543,41 @@ fun isTheoreticalRestDay(date: LocalDate, referenceRestDate: LocalDate): Boolean
     return if (rem >= 0) rem == 0L else rem == -5L || rem == 0L
 }
 
+fun extractTextFromUri(context: Context, uri: Uri): String {
+    return context.contentResolver.openInputStream(uri)?.use { stream ->
+        val doc = PDDocument.load(stream)
+        val stripper = PDFTextStripper()
+        val text = stripper.getText(doc)
+        doc.close()
+        text
+    } ?: ""
+}
+
+fun savePdfLocally(context: Context, uri: Uri, fileName: String) {
+    val archiveDir = File(context.filesDir, "pdf_archive")
+    if (!archiveDir.exists()) archiveDir.mkdirs()
+    val destFile = File(archiveDir, fileName)
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        FileOutputStream(destFile).use { output ->
+            input.copyTo(output)
+        }
+    }
+}
+
+fun getFileName(context: Context, uri: Uri): String? {
+    var result: String? = null
+    if (uri.scheme == "content") {
+        val cursor = context.contentResolver.query(uri, null, null, null, null)
+        cursor?.use { c ->
+            if (c.moveToFirst()) {
+                val index = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (index != -1) result = c.getString(index)
+            }
+        }
+    }
+    return result ?: uri.path?.let { File(it).name }
+}
+
 fun parseTextOrPdf(rawText: String, fileName: String): List<Shift> {
     val shifts = mutableListOf<Shift>()
     val lines = rawText.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -570,7 +605,7 @@ fun parseTextOrPdf(rawText: String, fileName: String): List<Shift> {
                 dayOfWeekStr?.let {
                     val expectedDow = getDayOfWeekFromAbbr(it)
                     if (expectedDow != null && parsedDate.dayOfWeek != expectedDow) {
-                        warning = "Incongruenza: $dateStr è ${parsedDate.dayOfWeek}, ma il PDF indica$it"
+                        warning = "Incongruenza: $dateStr è ${parsedDate.dayOfWeek}, ma il PDF indica $it"
                     }
                 }
 
@@ -613,4 +648,41 @@ private fun formatTime(t: String): String {
 private fun getDayOfWeekFromAbbr(abbr: String): DayOfWeek? {
     return when {
         abbr.contains("LUN") -> DayOfWeek.MONDAY
-        abbr.contains("MAR") -> DayOfWeek
+        abbr.contains("MAR") -> DayOfWeek.TUESDAY
+        abbr.contains("MER") -> DayOfWeek.WEDNESDAY
+        abbr.contains("GIO") -> DayOfWeek.THURSDAY
+        abbr.contains("VEN") -> DayOfWeek.FRIDAY
+        abbr.contains("SAB") -> DayOfWeek.SATURDAY
+        abbr.contains("DOM") -> DayOfWeek.SUNDAY
+        else -> null
+    }
+}
+
+private fun loadShifts(prefs: android.content.SharedPreferences): List<Shift> {
+    val raw = prefs.getString(KEY_SHIFTS_JSON, null) ?: return emptyList()
+    val list = mutableListOf<Shift>()
+    return try {
+        val array = JSONArray(raw)
+        for (i in 0 until array.length()) {
+            list.add(Shift.fromJson(array.getJSONObject(i)))
+        }
+        list
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+private fun loadHistory(prefs: android.content.SharedPreferences): List<HistoryEntry> {
+    val raw = prefs.getString(KEY_HISTORY_JSON, null) ?: return emptyList()
+    val list = mutableListOf<HistoryEntry>()
+    return try {
+        val array = JSONArray(raw)
+        for (i in 0 until array.length()) {
+            val obj = array.getJSONObject(i)
+            list.add(HistoryEntry(obj.getString("time"), obj.getString("desc")))
+        }
+        list
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
