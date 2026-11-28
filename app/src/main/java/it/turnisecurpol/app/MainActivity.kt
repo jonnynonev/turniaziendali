@@ -8,14 +8,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.UploadFile
@@ -23,8 +29,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.json.JSONArray
@@ -46,9 +54,30 @@ private val WarningRed = Color(0xFFD32F2F)
 
 private const val PREFS = "turni_settings"
 private const val KEY_SENDER = "sender_email"
+private const val KEY_RECEIVER = "receiver_email"
 private const val KEY_REST_REF = "rest_reference_date"
 private const val KEY_SHIFTS_JSON = "shifts_data_json"
 private const val KEY_HISTORY_JSON = "history_data_json"
+private const val KEY_IMPORTED_FILES_JSON = "imported_inbox_files_json"
+
+private const val KEY_COLOR_MORNING = "color_morning"
+private const val KEY_COLOR_AFTERNOON = "color_afternoon"
+private const val KEY_COLOR_NIGHT = "color_night"
+private const val KEY_COLOR_REST = "color_rest"
+
+private val ColorPaletteOptions = listOf(
+    "Giallo" to 0xFFFFEB3B,
+    "Rosso" to 0xFFEF5350,
+    "Blu" to 0xFF42A5F5,
+    "Verde" to 0xFF66BB6A,
+    "Arancione" to 0xFFFFA726,
+    "Viola" to 0xFFAB47BC,
+    "Azzurro" to 0xFF26C6DA
+)
+
+enum class DayCategory {
+    MORNING, AFTERNOON, NIGHT, REST_OR_LEAVE, NONE
+}
 
 data class ShiftSegment(
     val start: String,
@@ -68,24 +97,46 @@ data class ShiftSegment(
         if (to <= from) to += 1440
         return (to - from) / 60.0
     }
+
+    fun startHour(): Int {
+        return start.split(":").firstOrNull()?.toIntOrNull() ?: 7
+    }
 }
 
 data class Shift(
     val date: LocalDate,
     val segments: List<ShiftSegment>,
     val isRestDay: Boolean = false,
+    val dayType: String = if (isRestDay) "RIPOSO" else "TURNO", // TURNO, RIPOSO, PERMESSO, MALATTIA
     val isManualEdit: Boolean = false,
     val pdfName: String? = null,
     val dateMismatchWarning: String? = null
 ) {
-    val totalHours: Double get() = if (isRestDay) 0.0 else segments.sumOf { it.durationHours() }
-    val ordinaryHours: Double get() = if (isRestDay) 0.0 else minOf(7.0, totalHours)
-    val overtimeHours: Double get() = if (isRestDay) 0.0 else maxOf(0.0, totalHours - 7.0)
+    val isLeaveOrRest: Boolean
+        get() = isRestDay || dayType == "RIPOSO" || dayType == "PERMESSO" || dayType == "MALATTIA"
+
+    val totalHours: Double get() = if (isLeaveOrRest) 0.0 else segments.sumOf { it.durationHours() }
+    val ordinaryHours: Double get() = if (isLeaveOrRest) 0.0 else minOf(7.0, totalHours)
+    val overtimeHours: Double get() = if (isLeaveOrRest) 0.0 else maxOf(0.0, totalHours - 7.0)
+
+    fun primaryCategory(): DayCategory {
+        if (isLeaveOrRest) return DayCategory.REST_OR_LEAVE
+        if (segments.isEmpty()) return DayCategory.NONE
+        val first = segments.first()
+        if (first.start == "23:00" && first.end == "07:00") return DayCategory.NIGHT
+        val h = first.startHour()
+        return when {
+            h < 12 -> DayCategory.MORNING
+            h < 20 -> DayCategory.AFTERNOON
+            else -> DayCategory.NIGHT
+        }
+    }
 
     fun toJson(): JSONObject {
         val obj = JSONObject()
         obj.put("date", date.toString())
         obj.put("isRestDay", isRestDay)
+        obj.put("dayType", dayType)
         obj.put("isManualEdit", isManualEdit)
         obj.put("pdfName", pdfName ?: "")
         obj.put("warning", dateMismatchWarning ?: "")
@@ -106,6 +157,8 @@ data class Shift(
         fun fromJson(obj: JSONObject): Shift {
             val date = LocalDate.parse(obj.getString("date"))
             val isRestDay = obj.optBoolean("isRestDay", false)
+            val dayType = obj.optString("dayType").takeIf { it.isNotEmpty() }
+                ?: if (isRestDay) "RIPOSO" else "TURNO"
             val isManualEdit = obj.optBoolean("isManualEdit", false)
             val pdfName = obj.optString("pdfName").takeIf { it.isNotEmpty() }
             val warning = obj.optString("warning").takeIf { it.isNotEmpty() }
@@ -124,12 +177,16 @@ data class Shift(
                     )
                 }
             }
-            return Shift(date, segList, isRestDay, isManualEdit, pdfName, warning)
+            return Shift(date, segList, isRestDay, dayType, isManualEdit, pdfName, warning)
         }
     }
 }
 
 data class HistoryEntry(val timestamp: String, val description: String)
+
+private enum class AppScreen {
+    SHIFTS, CALENDAR, HISTORY, SETTINGS
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -142,21 +199,41 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun TurniSecurpolApp(context: Context) {
     val prefs = remember { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
-    var senderEmail by remember { mutableStateOf(prefs.getString(KEY_SENDER, "turnazione_securpol2@securpolpuglia.it") ?: "") }
+
+    var senderEmail by remember {
+        mutableStateOf(prefs.getString(KEY_SENDER, "turnazione_securpol2@securpolpuglia.it") ?: "")
+    }
     var emailDraft by remember { mutableStateOf(senderEmail) }
-    var savedMessage by remember { mutableStateOf(false) }
+
+    var receiverEmail by remember {
+        mutableStateOf(prefs.getString(KEY_RECEIVER, "") ?: "")
+    }
+    var receiverDraft by remember { mutableStateOf(receiverEmail) }
+
+    var savedMessage by remember { mutableStateOf<String?>(null) }
 
     var restRefStr by remember { mutableStateOf(prefs.getString(KEY_REST_REF, "2026-11-29") ?: "2026-11-29") }
-    var restReference by remember { mutableStateOf(runCatching { LocalDate.parse(restRefStr) }.getOrDefault(LocalDate.of(2026, 11, 29))) }
+    var restReference by remember {
+        mutableStateOf(runCatching { LocalDate.parse(restRefStr) }.getOrDefault(LocalDate.of(2026, 11, 29)))
+    }
+
+    var morningColorHex by remember { mutableLongStateOf(prefs.getLong(KEY_COLOR_MORNING, 0xFFFFEB3B)) }
+    var afternoonColorHex by remember { mutableLongStateOf(prefs.getLong(KEY_COLOR_AFTERNOON, 0xFFEF5350)) }
+    var nightColorHex by remember { mutableLongStateOf(prefs.getLong(KEY_COLOR_NIGHT, 0xFF42A5F5)) }
+    var restColorHex by remember { mutableLongStateOf(prefs.getLong(KEY_COLOR_REST, 0xFF66BB6A)) }
 
     var shownMonth by remember { mutableStateOf(YearMonth.of(2026, 12)) }
-    var settingsVisible by remember { mutableStateOf(false) }
-    var historyVisible by remember { mutableStateOf(false) }
+    var currentScreen by remember { mutableStateOf(AppScreen.SHIFTS) }
     var showEditDialog by remember { mutableStateOf<Shift?>(null) }
     var isNewShiftDialog by remember { mutableStateOf(false) }
 
     var shifts by remember { mutableStateOf(loadShifts(prefs)) }
     var historyLogs by remember { mutableStateOf(loadHistory(prefs)) }
+    var importedFiles by remember { mutableStateOf(loadImportedFiles(prefs)) }
+
+    val inboxDir = remember {
+        File(context.filesDir, "mail_inbox").apply { if (!exists()) mkdirs() }
+    }
 
     fun saveAllShifts(newList: List<Shift>) {
         shifts = newList
@@ -179,6 +256,57 @@ fun TurniSecurpolApp(context: Context) {
         prefs.edit().putString(KEY_HISTORY_JSON, array.toString()).apply()
     }
 
+    fun markFileImported(name: String) {
+        val updated = importedFiles + name
+        importedFiles = updated
+        prefs.edit().putString(KEY_IMPORTED_FILES_JSON, JSONArray(updated).toString()).apply()
+    }
+
+    fun runInboxFolderImport(showToastWhenEmpty: Boolean = true) {
+        val candidates = inboxDir.listFiles()
+            ?.filter { it.isFile && it.name !in importedFiles }
+            ?.sortedBy { it.name }
+            .orEmpty()
+
+        if (candidates.isEmpty()) {
+            if (showToastWhenEmpty) {
+                Toast.makeText(context, "Nessun nuovo file nella cartella mail_inbox", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
+        val map = shifts.associateBy { it.date }.toMutableMap()
+        var totalImportedShifts = 0
+        var processedFilesCount = 0
+
+        candidates.forEach { file ->
+            val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+            val parsed = parseTextOrPdf(text, file.name)
+            parsed.forEach { shift ->
+                val wasTheoreticalRest = isTheoreticalRestDay(shift.date, restReference)
+                if (wasTheoreticalRest && !shift.isLeaveOrRest) {
+                    addHistory("Attenzione ${shift.date}: riposo teorico 5+1 sostituito da turno in ${file.name}")
+                }
+                map[shift.date] = shift
+                totalImportedShifts++
+            }
+            markFileImported(file.name)
+            processedFilesCount++
+            addHistory("Auto-import da cartella mail (${file.name}): ${parsed.size} turni rilevati")
+        }
+
+        saveAllShifts(map.values.sortedBy { it.date })
+        Toast.makeText(
+            context,
+            "Importati $totalImportedShifts turni da $processedFilesCount file",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
+    LaunchedEffect(Unit) {
+        runInboxFolderImport(showToastWhenEmpty = false)
+    }
+
     val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         uri?.let {
             val fileName = getFileName(context, uri) ?: "turno_${System.currentTimeMillis()}.pdf"
@@ -188,7 +316,13 @@ fun TurniSecurpolApp(context: Context) {
                 val parsedShifts = parseTextOrPdf(extractedText, fileName)
                 if (parsedShifts.isNotEmpty()) {
                     val map = shifts.associateBy { it.date }.toMutableMap()
-                    parsedShifts.forEach { map[it.date] = it }
+                    parsedShifts.forEach { shift ->
+                        val wasTheoreticalRest = isTheoreticalRestDay(shift.date, restReference)
+                        if (wasTheoreticalRest && !shift.isLeaveOrRest) {
+                            addHistory("Attenzione ${shift.date}: riposo teorico 5+1 sostituito da turno in $fileName")
+                        }
+                        map[shift.date] = shift
+                    }
                     saveAllShifts(map.values.sortedBy { it.date })
                     addHistory("Importato file $fileName: ${parsedShifts.size} turni caricati.")
                     Toast.makeText(context, "Importati ${parsedShifts.size} turni e archiviato file", Toast.LENGTH_LONG).show()
@@ -206,6 +340,16 @@ fun TurniSecurpolApp(context: Context) {
     val ordinary = monthShifts.sumOf { it.ordinaryHours }
     val overtime = monthShifts.sumOf { it.overtimeHours }
 
+    fun colorForCategory(category: DayCategory): Color {
+        return when (category) {
+            DayCategory.MORNING -> Color(morningColorHex)
+            DayCategory.AFTERNOON -> Color(afternoonColorHex)
+            DayCategory.NIGHT -> Color(nightColorHex)
+            DayCategory.REST_OR_LEAVE -> Color(restColorHex)
+            DayCategory.NONE -> Color.Transparent
+        }
+    }
+
     MaterialTheme(colorScheme = lightColorScheme(primary = Navy, secondary = Teal, background = Background)) {
         Scaffold(
             containerColor = Background,
@@ -213,34 +357,48 @@ fun TurniSecurpolApp(context: Context) {
                 TopAppBar(
                     title = {
                         Text(
-                            when {
-                                settingsVisible -> "Impostazioni"
-                                historyVisible -> "Storico Modifiche"
-                                else -> "Turni Securpol"
+                            when (currentScreen) {
+                                AppScreen.SHIFTS -> "Turni Securpol"
+                                AppScreen.CALENDAR -> "Calendario Turni"
+                                AppScreen.HISTORY -> "Storico Modifiche"
+                                AppScreen.SETTINGS -> "Impostazioni"
                             },
                             fontWeight = FontWeight.Bold
                         )
                     },
                     actions = {
-                        IconButton(onClick = { historyVisible = !historyVisible; settingsVisible = false }) {
+                        IconButton(onClick = {
+                            currentScreen = if (currentScreen == AppScreen.CALENDAR) AppScreen.SHIFTS else AppScreen.CALENDAR
+                        }) {
+                            Icon(Icons.Default.CalendarMonth, contentDescription = "Calendario")
+                        }
+                        IconButton(onClick = {
+                            currentScreen = if (currentScreen == AppScreen.HISTORY) AppScreen.SHIFTS else AppScreen.HISTORY
+                        }) {
                             Icon(Icons.Default.History, contentDescription = "Storico")
                         }
                         IconButton(onClick = {
-                            settingsVisible = !settingsVisible
-                            historyVisible = false
-                            emailDraft = senderEmail
-                            savedMessage = false
-                        }) { Icon(Icons.Default.Settings, contentDescription = "Impostazioni") }
+                            if (currentScreen == AppScreen.SETTINGS) {
+                                currentScreen = AppScreen.SHIFTS
+                            } else {
+                                currentScreen = AppScreen.SETTINGS
+                                emailDraft = senderEmail
+                                receiverDraft = receiverEmail
+                                savedMessage = null
+                            }
+                        }) {
+                            Icon(Icons.Default.Settings, contentDescription = "Impostazioni")
+                        }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Background)
                 )
             },
             floatingActionButton = {
-                if (!settingsVisible && !historyVisible) {
+                if (currentScreen == AppScreen.SHIFTS || currentScreen == AppScreen.CALENDAR) {
                     FloatingActionButton(
                         onClick = {
                             isNewShiftDialog = true
-                            showEditDialog = Shift(date = LocalDate.now(), segments = emptyList())
+                            showEditDialog = Shift(date = shownMonth.atDay(1), segments = emptyList())
                         },
                         containerColor = Teal,
                         contentColor = Color.White
@@ -250,8 +408,8 @@ fun TurniSecurpolApp(context: Context) {
                 }
             }
         ) { padding ->
-            when {
-                historyVisible -> {
+            when (currentScreen) {
+                AppScreen.HISTORY -> {
                     Column(
                         Modifier.padding(padding).padding(16.dp).fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -273,37 +431,99 @@ fun TurniSecurpolApp(context: Context) {
                         }
                     }
                 }
-                settingsVisible -> {
+
+                AppScreen.CALENDAR -> {
+                    CalendarPanel(
+                        modifier = Modifier.padding(padding),
+                        shownMonth = shownMonth,
+                        onMonthChange = { shownMonth = it },
+                        shifts = shifts,
+                        restReference = restReference,
+                        colorForCategory = ::colorForCategory,
+                        onScanInbox = { runInboxFolderImport(showToastWhenEmpty = true) },
+                        onDayClick = { date ->
+                            val existing = shifts.find { it.date == date }
+                            if (existing != null) {
+                                isNewShiftDialog = false
+                                showEditDialog = existing
+                            } else {
+                                isNewShiftDialog = true
+                                val isRest = isTheoreticalRestDay(date, restReference)
+                                showEditDialog = Shift(
+                                    date = date,
+                                    segments = emptyList(),
+                                    isRestDay = isRest,
+                                    dayType = if (isRest) "RIPOSO" else "TURNO"
+                                )
+                            }
+                        }
+                    )
+                }
+
+                AppScreen.SETTINGS -> {
                     Column(
                         Modifier.padding(padding).padding(20.dp).fillMaxSize().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text("Configurazione Aziendale & Gmail", style = MaterialTheme.typography.headlineSmall)
+                        Text("Configurazione Email & Cartella Mail", style = MaterialTheme.typography.headlineSmall)
+
                         OutlinedTextField(
                             value = emailDraft,
-                            onValueChange = { emailDraft = it; savedMessage = false },
+                            onValueChange = { emailDraft = it; savedMessage = null },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
                             label = { Text("Email mittente turni") }
                         )
+
+                        OutlinedTextField(
+                            value = receiverDraft,
+                            onValueChange = { receiverDraft = it; savedMessage = null },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            label = { Text("Email ricevitore (la tua email)") },
+                            placeholder = { Text("es. nome.cognome@gmail.com") }
+                        )
+
                         Button(
                             onClick = {
-                                val cleaned = emailDraft.trim()
-                                if (cleaned.contains("@")) {
-                                    senderEmail = cleaned
-                                    prefs.edit().putString(KEY_SENDER, cleaned).apply()
-                                    savedMessage = true
-                                    addHistory("Modificato indirizzo mittente in: $cleaned")
+                                val cleanedSender = emailDraft.trim()
+                                val cleanedReceiver = receiverDraft.trim()
+                                if (cleanedSender.contains("@")) {
+                                    senderEmail = cleanedSender
+                                    prefs.edit().putString(KEY_SENDER, cleanedSender).apply()
                                 }
+                                receiverEmail = cleanedReceiver
+                                prefs.edit().putString(KEY_RECEIVER, cleanedReceiver).apply()
+                                savedMessage = "Salvato — Mittente: $senderEmail" +
+                                    if (receiverEmail.isNotEmpty()) " | Ricevitore: $receiverEmail" else ""
+                                addHistory("Aggiornate email: mittente=$senderEmail, ricevitore=$receiverEmail")
                             },
                             enabled = emailDraft.trim().contains("@")
-                        ) { Text("Salva Indirizzo") }
+                        ) {
+                            Text("Salva Indirizzi Email")
+                        }
 
-                        if (savedMessage) Text("Indirizzo salvato: $senderEmail", color = Teal)
+                        savedMessage?.let { Text(it, color = Teal, fontWeight = FontWeight.SemiBold) }
+
+                        HorizontalDivider()
+                        Text("Cartella Importazione Automatica Mail", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Cartella locale: ${inboxDir.absolutePath}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.Gray
+                        )
+                        Button(
+                            onClick = { runInboxFolderImport(showToastWhenEmpty = true) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Teal)
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Importa Ora da Cartella Mail")
+                        }
 
                         HorizontalDivider()
                         Text("Ciclo Riposi (5 Lavoro + 1 Riposo)", style = MaterialTheme.typography.titleMedium)
-                        Text("Imposta una data di riposo certa per calcolare i riposi teorici ciclici.")
+                        Text("Imposta una data di riposo certa per prevedere i riposi futuri e verificare quelli confermati o spostati.")
                         OutlinedTextField(
                             value = restRefStr,
                             onValueChange = { restRefStr = it },
@@ -322,25 +542,66 @@ fun TurniSecurpolApp(context: Context) {
                         }) { Text("Aggiorna Riferimento Riposi") }
 
                         HorizontalDivider()
-                        Text("Strumenti & Importazione Manuale File", style = MaterialTheme.typography.titleMedium)
+                        Text("Colori Calendario (Modificabili)", style = MaterialTheme.typography.titleMedium)
+
+                        ColorSelectorRow(
+                            title = "Mattine",
+                            selectedHex = morningColorHex,
+                            onSelect = {
+                                morningColorHex = it
+                                prefs.edit().putLong(KEY_COLOR_MORNING, it).apply()
+                            }
+                        )
+                        ColorSelectorRow(
+                            title = "Pomeriggi",
+                            selectedHex = afternoonColorHex,
+                            onSelect = {
+                                afternoonColorHex = it
+                                prefs.edit().putLong(KEY_COLOR_AFTERNOON, it).apply()
+                            }
+                        )
+                        ColorSelectorRow(
+                            title = "Notti",
+                            selectedHex = nightColorHex,
+                            onSelect = {
+                                nightColorHex = it
+                                prefs.edit().putLong(KEY_COLOR_NIGHT, it).apply()
+                            }
+                        )
+                        ColorSelectorRow(
+                            title = "Riposi / Permessi / Malattia",
+                            selectedHex = restColorHex,
+                            onSelect = {
+                                restColorHex = it
+                                prefs.edit().putLong(KEY_COLOR_REST, it).apply()
+                            }
+                        )
+
+                        HorizontalDivider()
                         Button(
                             onClick = { filePickerLauncher.launch("*/*") },
                             colors = ButtonDefaults.buttonColors(containerColor = Navy)
                         ) {
                             Icon(Icons.Default.UploadFile, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Carica File Turni")
+                            Text("Carica File Manuale")
                         }
                     }
                 }
-                else -> {
+
+                AppScreen.SHIFTS -> {
                     Column(
                         Modifier.padding(padding).padding(horizontal = 16.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text(
-                                shownMonth.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ITALIAN)).replaceFirstChar { it.uppercase() },
+                                shownMonth.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ITALIAN))
+                                    .replaceFirstChar { it.uppercase() },
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold
                             )
@@ -353,7 +614,12 @@ fun TurniSecurpolApp(context: Context) {
                         Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = Navy)) {
                             Column(Modifier.padding(18.dp)) {
                                 Text("Totale Ore del Mese", color = Color.White.copy(alpha = .75f))
-                                Text("%.1f ore".format(Locale.ITALIAN, total), color = Color.White, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "%.1f ore".format(Locale.ITALIAN, total),
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.headlineLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
                                 Spacer(Modifier.height(8.dp))
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text("Ordinarie: %.1f h".format(Locale.ITALIAN, ordinary), color = Color.White)
@@ -362,12 +628,23 @@ fun TurniSecurpolApp(context: Context) {
                             }
                         }
 
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Text("Turni Registrati", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            OutlinedButton(onClick = { filePickerLauncher.launch("*/*") }) {
-                                Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Importa File", fontSize = 12.sp)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(onClick = { currentScreen = AppScreen.CALENDAR }) {
+                                    Icon(Icons.Default.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Calendario", fontSize = 12.sp)
+                                }
+                                OutlinedButton(onClick = { filePickerLauncher.launch("*/*") }) {
+                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Importa", fontSize = 12.sp)
+                                }
                             }
                         }
 
@@ -376,7 +653,11 @@ fun TurniSecurpolApp(context: Context) {
                                 Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text("Nessun turno registrato per questo mese.", fontWeight = FontWeight.SemiBold)
                                     Spacer(Modifier.height(4.dp))
-                                    Text("Usa il tasto '+' in basso per aggiungere un turno o premi 'Importa File'.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                    Text(
+                                        "Usa '+' per aggiungere un turno, apri il Calendario o importa da file/cartella mail.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.Gray
+                                    )
                                 }
                             }
                         } else {
@@ -406,22 +687,31 @@ fun TurniSecurpolApp(context: Context) {
                                                 Text("⚠️ ${shift.dateMismatchWarning}", color = WarningRed, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                                             }
 
-                                            if (shift.isRestDay) {
-                                                Text("TURNO DI RIPOSO", color = Teal, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp))
+                                            if (shift.isLeaveOrRest) {
+                                                val label = when (shift.dayType) {
+                                                    "PERMESSO" -> "PERMESSO"
+                                                    "MALATTIA" -> "MALATTIA"
+                                                    else -> "TURNO DI RIPOSO"
+                                                }
+                                                Text(label, color = Teal, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 4.dp))
                                             } else {
                                                 shift.segments.forEach { seg ->
                                                     Text("• ${seg.start} – ${seg.end} | ${seg.role} (${seg.location})", style = MaterialTheme.typography.bodyMedium)
                                                 }
                                                 Spacer(Modifier.height(4.dp))
                                                 Text(
-                                                    "Totale: %.1f h  (Ord. %.1f h | Straord. %.1f h)".format(Locale.ITALIAN, shift.totalHours, shift.ordinaryHours, shift.overtimeHours),
+                                                    "Totale: %.1f h  (Ord. %.1f h | Straord. %.1f h)".format(
+                                                        Locale.ITALIAN, shift.totalHours, shift.ordinaryHours, shift.overtimeHours
+                                                    ),
                                                     style = MaterialTheme.typography.bodySmall,
                                                     fontWeight = FontWeight.SemiBold
                                                 )
                                             }
 
-                                            if (isTheoreticalRest && !shift.isRestDay) {
-                                                Text("ℹ️ Giorno di riposo teorico da ciclo 5+1", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                                            if (isTheoreticalRest && !shift.isLeaveOrRest) {
+                                                Text("⚠️ Riposo teorico 5+1 non confermato (turno presente)", style = MaterialTheme.typography.labelSmall, color = WarningRed)
+                                            } else if (isTheoreticalRest) {
+                                                Text("✓ Riposo teorico / confermato da ciclo 5+1", style = MaterialTheme.typography.labelSmall, color = Teal)
                                             }
 
                                             shift.pdfName?.let {
@@ -446,15 +736,222 @@ fun TurniSecurpolApp(context: Context) {
                         map[updatedShift.date] = updatedShift
                         saveAllShifts(map.values.sortedBy { it.date })
                         val action = if (isNewShiftDialog) "Aggiunto" else "Modificato"
-                        addHistory("$action turno del ${updatedShift.date}")
+                        addHistory("$action ${updatedShift.dayType.lowercase()} del ${updatedShift.date}")
                         showEditDialog = null
                     },
                     onDelete = { dateToDelete ->
                         val updated = shifts.filterNot { it.date == dateToDelete }
                         saveAllShifts(updated)
-                        addHistory("Eliminato turno del $dateToDelete")
+                        addHistory("Eliminato record del $dateToDelete")
                         showEditDialog = null
                     }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun CalendarPanel(
+    modifier: Modifier = Modifier,
+    shownMonth: YearMonth,
+    onMonthChange: (YearMonth) -> Unit,
+    shifts: List<Shift>,
+    restReference: LocalDate,
+    colorForCategory: (DayCategory) -> Color,
+    onScanInbox: () -> Unit,
+    onDayClick: (LocalDate) -> Unit
+) {
+    val shiftsByDate = remember(shifts) { shifts.associateBy { it.date } }
+    val firstOfMonth = shownMonth.atDay(1)
+    val daysInMonth = shownMonth.lengthOfMonth()
+    // Lunedì = 0 ... Domenica = 6
+    val leadingEmptyDays = (firstOfMonth.dayOfWeek.value - 1).coerceAtLeast(0)
+
+    Column(
+        modifier = modifier.padding(horizontal = 14.dp, vertical = 8.dp).fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                shownMonth.format(DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ITALIAN))
+                    .replaceFirstChar { it.uppercase() },
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { onMonthChange(shownMonth.minusMonths(1)) }) { Text("‹", fontSize = 22.sp) }
+                TextButton(onClick = { onMonthChange(shownMonth.plusMonths(1)) }) { Text("›", fontSize = 22.sp) }
+            }
+        }
+
+        // Legenda colori
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            LegendChip("Mattina", colorForCategory(DayCategory.MORNING))
+            LegendChip("Pomeriggio", colorForCategory(DayCategory.AFTERNOON))
+            LegendChip("Notte", colorForCategory(DayCategory.NIGHT))
+            LegendChip("Riposo/Perm.", colorForCategory(DayCategory.REST_OR_LEAVE))
+        }
+
+        // Intestazione giorni settimana
+        Row(Modifier.fillMaxWidth()) {
+            listOf("LUN", "MAR", "MER", "GIO", "VEN", "SAB", "DOM").forEach { d ->
+                Text(
+                    d,
+                    modifier = Modifier.weight(1f),
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.Gray
+                )
+            }
+        }
+
+        val totalCells = leadingEmptyDays + daysInMonth
+        val rows = (totalCells + 6) / 7
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (r in 0 until rows) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    for (c in 0 until 7) {
+                        val cellIndex = r * 7 + c
+                        val dayNum = cellIndex - leadingEmptyDays + 1
+                        if (dayNum < 1 || dayNum > daysInMonth) {
+                            Box(Modifier.weight(1f).height(52.dp))
+                        } else {
+                            val date = shownMonth.atDay(dayNum)
+                            val shift = shiftsByDate[date]
+                            val isTheoreticalRest = isTheoreticalRestDay(date, restReference)
+
+                            val category = when {
+                                shift != null -> shift.primaryCategory()
+                                isTheoreticalRest -> DayCategory.REST_OR_LEAVE
+                                else -> DayCategory.NONE
+                            }
+
+                            val bgColor = if (category == DayCategory.NONE) {
+                                CardBg
+                            } else {
+                                colorForCategory(category).copy(alpha = 0.78f)
+                            }
+
+                            val borderColor = when {
+                                shift != null && shift.dateMismatchWarning != null -> WarningRed
+                                shift != null && isTheoreticalRest && !shift.isLeaveOrRest -> WarningRed
+                                else -> Color.LightGray.copy(alpha = 0.5f)
+                            }
+
+                            val badgeText = when {
+                                shift != null && shift.dayType == "PERMESSO" -> "PERM"
+                                shift != null && shift.dayType == "MALATTIA" -> "MAL"
+                                shift != null && shift.isLeaveOrRest -> "RIP"
+                                shift != null && shift.segments.isNotEmpty() -> shift.segments.first().start.take(5)
+                                isTheoreticalRest -> "5+1?"
+                                else -> ""
+                            }
+
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(52.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(bgColor)
+                                    .border(1.5.dp, borderColor, RoundedCornerShape(8.dp))
+                                    .clickable { onDayClick(date) }
+                                    .padding(4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        dayNum.toString(),
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                        color = Navy
+                                    )
+                                    if (badgeText.isNotEmpty()) {
+                                        Text(
+                                            badgeText,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Navy
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = CardBg)) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Previsione Riposi (Ciclo 5+1)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "• '5+1?' indica un giorno di riposo previsto dal ciclo 5 lavoro + 1 riposo.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    "• Se in quel giorno compare un turno o una modifica, il bordo rosso segnala la variazione rispetto alla previsione.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(onClick = onScanInbox) {
+                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Verifica nuove mail in cartella", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LegendChip(label: String, color: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Box(
+            Modifier
+                .size(12.dp)
+                .clip(CircleShape)
+                .background(color)
+                .border(1.dp, Color.Gray, CircleShape)
+        )
+        Text(label, fontSize = 10.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun ColorSelectorRow(
+    title: String,
+    selectedHex: Long,
+    onSelect: (Long) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            ColorPaletteOptions.forEach { (_, hex) ->
+                val isSelected = selectedHex == hex
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color(hex))
+                        .border(
+                            width = if (isSelected) 3.dp else 1.dp,
+                            color = if (isSelected) Navy else Color.Gray,
+                            shape = CircleShape
+                        )
+                        .clickable { onSelect(hex) }
                 )
             }
         }
@@ -470,17 +967,31 @@ fun ShiftEditDialog(
     onDelete: (LocalDate) -> Unit
 ) {
     var dateText by remember { mutableStateOf(initialShift.date.toString()) }
-    var isRestDay by remember { mutableStateOf(initialShift.isRestDay) }
+    var selectedType by remember {
+        mutableStateOf(
+            when {
+                initialShift.dayType == "PERMESSO" -> "PERMESSO"
+                initialShift.dayType == "MALATTIA" -> "MALATTIA"
+                initialShift.isRestDay || initialShift.dayType == "RIPOSO" -> "RIPOSO"
+                else -> "TURNO"
+            }
+        )
+    }
     var startText by remember { mutableStateOf(initialShift.segments.firstOrNull()?.start ?: "07:00") }
     var endText by remember { mutableStateOf(initialShift.segments.firstOrNull()?.end ?: "15:00") }
     var locationText by remember { mutableStateOf(initialShift.segments.firstOrNull()?.location ?: "PO S. PAOLO") }
     var roleText by remember { mutableStateOf(initialShift.segments.firstOrNull()?.role ?: "VIGILANZA FISSA") }
 
+    val isLeaveOrRest = selectedType != "TURNO"
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (isNew) "Nuovo Turno" else "Modifica Turno") },
+        title = { Text(if (isNew) "Nuovo Giorno / Turno" else "Modifica Giorno / Turno") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
                 OutlinedTextField(
                     value = dateText,
                     onValueChange = { dateText = it },
@@ -488,15 +999,31 @@ fun ShiftEditDialog(
                     singleLine = true
                 )
 
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = isRestDay, onCheckedChange = { isRestDay = it })
-                    Text("Turno di Riposo")
+                Text("Tipologia giornata:", style = MaterialTheme.typography.labelMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("TURNO", "RIPOSO", "PERMESSO", "MALATTIA").forEach { type ->
+                        FilterChip(
+                            selected = selectedType == type,
+                            onClick = { selectedType = type },
+                            label = { Text(type.take(4), fontSize = 11.sp) }
+                        )
+                    }
                 }
 
-                if (!isRestDay) {
+                if (!isLeaveOrRest) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = startText, onValueChange = { startText = it }, label = { Text("Inizio (HH:mm)") }, modifier = Modifier.weight(1f))
-                        OutlinedTextField(value = endText, onValueChange = { endText = it }, label = { Text("Fine (HH:mm)") }, modifier = Modifier.weight(1f))
+                        OutlinedTextField(
+                            value = startText,
+                            onValueChange = { startText = it },
+                            label = { Text("Inizio (HH:mm)") },
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = endText,
+                            onValueChange = { endText = it },
+                            label = { Text("Fine (HH:mm)") },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                     OutlinedTextField(value = roleText, onValueChange = { roleText = it }, label = { Text("Mansione/Tipologia") })
                     OutlinedTextField(value = locationText, onValueChange = { locationText = it }, label = { Text("Presidio/Obiettivo") })
@@ -507,11 +1034,12 @@ fun ShiftEditDialog(
             Button(onClick = {
                 val parsedDate = runCatching { LocalDate.parse(dateText) }.getOrNull()
                 if (parsedDate != null) {
-                    val segments = if (isRestDay) emptyList() else listOf(ShiftSegment(startText, endText, locationText, roleText))
+                    val segments = if (isLeaveOrRest) emptyList() else listOf(ShiftSegment(startText, endText, locationText, roleText))
                     val updated = Shift(
                         date = parsedDate,
                         segments = segments,
-                        isRestDay = isRestDay,
+                        isRestDay = selectedType == "RIPOSO",
+                        dayType = selectedType,
                         isManualEdit = true,
                         pdfName = initialShift.pdfName
                     )
@@ -605,15 +1133,24 @@ fun parseTextOrPdf(rawText: String, fileName: String): List<Shift> {
                 }
 
                 val fullContext = lines.drop(i).take(6).joinToString(" ").uppercase()
-                if (fullContext.contains("TURNO DI RIPOSO") || fullContext.contains("RIPOSO")) {
-                    shifts.add(Shift(date = parsedDate, segments = emptyList(), isRestDay = true, pdfName = fileName, dateMismatchWarning = warning))
-                } else {
-                    val times = timePattern.findAll(fullContext).map { it.value.replace(",", ":").replace(".", ":") }.toList()
-                    if (times.size >= 2) {
-                        val start = formatTime(times[0])
-                        val end = formatTime(times[1])
-                        val segment = ShiftSegment(start = start, end = end, location = "Azienda / Presidio", role = "VIGILANZA FISSA")
-                        shifts.add(Shift(date = parsedDate, segments = listOf(segment), isRestDay = false, pdfName = fileName, dateMismatchWarning = warning))
+                when {
+                    fullContext.contains("PERMESSO") -> {
+                        shifts.add(Shift(date = parsedDate, segments = emptyList(), isRestDay = false, dayType = "PERMESSO", pdfName = fileName, dateMismatchWarning = warning))
+                    }
+                    fullContext.contains("MALATTIA") -> {
+                        shifts.add(Shift(date = parsedDate, segments = emptyList(), isRestDay = false, dayType = "MALATTIA", pdfName = fileName, dateMismatchWarning = warning))
+                    }
+                    fullContext.contains("TURNO DI RIPOSO") || fullContext.contains("RIPOSO") -> {
+                        shifts.add(Shift(date = parsedDate, segments = emptyList(), isRestDay = true, dayType = "RIPOSO", pdfName = fileName, dateMismatchWarning = warning))
+                    }
+                    else -> {
+                        val times = timePattern.findAll(fullContext).map { it.value.replace(",", ":").replace(".", ":") }.toList()
+                        if (times.size >= 2) {
+                            val start = formatTime(times[0])
+                            val end = formatTime(times[1])
+                            val segment = ShiftSegment(start = start, end = end, location = "Azienda / Presidio", role = "VIGILANZA FISSA")
+                            shifts.add(Shift(date = parsedDate, segments = listOf(segment), isRestDay = false, dayType = "TURNO", pdfName = fileName, dateMismatchWarning = warning))
+                        }
                     }
                 }
             }
@@ -679,5 +1216,19 @@ private fun loadHistory(prefs: android.content.SharedPreferences): List<HistoryE
         list
     } catch (e: Exception) {
         emptyList()
+    }
+}
+
+private fun loadImportedFiles(prefs: android.content.SharedPreferences): Set<String> {
+    val raw = prefs.getString(KEY_IMPORTED_FILES_JSON, null) ?: return emptySet()
+    return try {
+        val array = JSONArray(raw)
+        val set = mutableSetOf<String>()
+        for (i in 0 until array.length()) {
+            set.add(array.getString(i))
+        }
+        set
+    } catch (e: Exception) {
+        emptySet()
     }
 }
