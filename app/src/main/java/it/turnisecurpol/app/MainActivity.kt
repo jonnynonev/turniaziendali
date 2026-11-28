@@ -1,6 +1,7 @@
 package it.turnisecurpol.app
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.widget.Toast
@@ -21,8 +22,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Login
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.*
@@ -35,8 +39,21 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.google.android.gms.auth.api.signin.GoogleSignIn
+import com.google.android.gms.auth.api.signin.GoogleSignInAccount
+import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.common.api.Scope
+import com.google.api.client.googleapis.extensions.android.gms.auth.GoogleAccountCredential
+import com.google.api.client.http.javanet.NetHttpTransport
+import com.google.api.client.json.gson.GsonFactory
+import com.google.api.services.gmail.Gmail
+import com.google.api.services.gmail.GmailScopes
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.time.DayOfWeek
@@ -44,6 +61,7 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
+import java.util.Collections
 import java.util.Locale
 
 private val Navy = Color(0xFF17243A)
@@ -107,7 +125,7 @@ data class Shift(
     val date: LocalDate,
     val segments: List<ShiftSegment>,
     val isRestDay: Boolean = false,
-    val dayType: String = if (isRestDay) "RIPOSO" else "TURNO", // TURNO, RIPOSO, PERMESSO, MALATTIA
+    val dayType: String = if (isRestDay) "RIPOSO" else "TURNO",
     val isManualEdit: Boolean = false,
     val pdfName: String? = null,
     val dateMismatchWarning: String? = null
@@ -191,14 +209,15 @@ private enum class AppScreen {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { TurniSecurpolApp(applicationContext) }
+        setContent { TurniSecurpolApp(applicationContext, this) }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TurniSecurpolApp(context: Context) {
+fun TurniSecurpolApp(context: Context, activity: ComponentActivity) {
     val prefs = remember { context.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+    val coroutineScope = rememberCoroutineScope()
 
     var senderEmail by remember {
         mutableStateOf(prefs.getString(KEY_SENDER, "turnazione_securpol2@securpolpuglia.it") ?: "")
@@ -211,6 +230,8 @@ fun TurniSecurpolApp(context: Context) {
     var receiverDraft by remember { mutableStateOf(receiverEmail) }
 
     var savedMessage by remember { mutableStateOf<String?>(null) }
+    var googleAccount by remember { mutableStateOf<GoogleSignInAccount?>(GoogleSignIn.getLastSignedInAccount(context)) }
+    var isSyncingGmail by remember { mutableStateOf(false) }
 
     var restRefStr by remember { mutableStateOf(prefs.getString(KEY_REST_REF, "2026-11-29") ?: "2026-11-29") }
     var restReference by remember {
@@ -231,8 +252,30 @@ fun TurniSecurpolApp(context: Context) {
     var historyLogs by remember { mutableStateOf(loadHistory(prefs)) }
     var importedFiles by remember { mutableStateOf(loadImportedFiles(prefs)) }
 
-    val inboxDir = remember {
-        File(context.filesDir, "mail_inbox").apply { if (!exists()) mkdirs() }
+    val googleSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
+        runCatching { task.result }.onSuccess { account ->
+            googleAccount = account
+            account.email?.let {
+                receiverEmail = it
+                receiverDraft = it
+                prefs.edit().putString(KEY_RECEIVER, it).apply()
+            }
+            Toast.makeText(context, "Connessione Google riuscita: ${account.email}", Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Toast.makeText(context, "Autenticazione Google non riuscita: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    fun requestGoogleSignIn() {
+        val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+            .requestEmail()
+            .requestScopes(Scope(GmailScopes.GMAIL_READONLY))
+            .build()
+        val client = GoogleSignIn.getClient(activity, gso)
+        googleSignInLauncher.launch(client.signInIntent)
     }
 
     fun saveAllShifts(newList: List<Shift>) {
@@ -262,75 +305,80 @@ fun TurniSecurpolApp(context: Context) {
         prefs.edit().putString(KEY_IMPORTED_FILES_JSON, JSONArray(updated).toString()).apply()
     }
 
-    fun runInboxFolderImport(showToastWhenEmpty: Boolean = true) {
-        val candidates = inboxDir.listFiles()
-            ?.filter { it.isFile && it.name !in importedFiles }
-            ?.sortedBy { it.name }
-            .orEmpty()
-
-        if (candidates.isEmpty()) {
-            if (showToastWhenEmpty) {
-                Toast.makeText(context, "Nessun nuovo file nella cartella mail_inbox", Toast.LENGTH_SHORT).show()
-            }
+    fun syncGmailDirectly() {
+        val acct = googleAccount
+        if (acct == null) {
+            Toast.makeText(context, "Prima connetti l'account Google nelle Impostazioni", Toast.LENGTH_SHORT).show()
             return
         }
 
-        val map = shifts.associateBy { it.date }.toMutableMap()
-        var totalImportedShifts = 0
-        var processedFilesCount = 0
-
-        candidates.forEach { file ->
-            val text = runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
-            val parsed = parseTextOrPdf(text, file.name)
-            parsed.forEach { shift ->
-                val wasTheoreticalRest = isTheoreticalRestDay(shift.date, restReference)
-                if (wasTheoreticalRest && !shift.isLeaveOrRest) {
-                    addHistory("Attenzione ${shift.date}: riposo teorico 5+1 sostituito da turno in ${file.name}")
-                }
-                map[shift.date] = shift
-                totalImportedShifts++
-            }
-            markFileImported(file.name)
-            processedFilesCount++
-            addHistory("Auto-import da cartella mail (${file.name}): ${parsed.size} turni rilevati")
-        }
-
-        saveAllShifts(map.values.sortedBy { it.date })
-        Toast.makeText(
-            context,
-            "Importati $totalImportedShifts turni da $processedFilesCount file",
-            Toast.LENGTH_LONG
-        ).show()
-    }
-
-    LaunchedEffect(Unit) {
-        runInboxFolderImport(showToastWhenEmpty = false)
-    }
-
-    val filePickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        uri?.let {
-            val fileName = getFileName(context, uri) ?: "turno_${System.currentTimeMillis()}.pdf"
+        isSyncingGmail = true
+        coroutineScope.launch(Dispatchers.IO) {
             try {
-                val extractedText = extractTextFromUri(context, uri)
-                savePdfLocally(context, uri, fileName)
-                val parsedShifts = parseTextOrPdf(extractedText, fileName)
-                if (parsedShifts.isNotEmpty()) {
-                    val map = shifts.associateBy { it.date }.toMutableMap()
-                    parsedShifts.forEach { shift ->
-                        val wasTheoreticalRest = isTheoreticalRestDay(shift.date, restReference)
-                        if (wasTheoreticalRest && !shift.isLeaveOrRest) {
-                            addHistory("Attenzione ${shift.date}: riposo teorico 5+1 sostituito da turno in $fileName")
-                        }
-                        map[shift.date] = shift
+                val credential = GoogleAccountCredential.usingOAuth2(
+                    context,
+                    Collections.singleton(GmailScopes.GMAIL_READONLY)
+                ).setSelectedAccountName(acct.email)
+
+                val service = Gmail.Builder(
+                    NetHttpTransport(),
+                    GsonFactory.getDefaultInstance(),
+                    credential
+                ).setApplicationName("Turni Securpol").build()
+
+                val query = "from:$senderEmail subject:\"Stampa servizi per dipendente\""
+                val response = service.users().messages().list("me").setQ(query).execute()
+                val messages = response.messages.orEmpty()
+
+                if (messages.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        isSyncingGmail = false
+                        Toast.makeText(context, "Nessun messaggio trovato da $senderEmail", Toast.LENGTH_LONG).show()
                     }
+                    return@launch
+                }
+
+                val map = shifts.associateBy { it.date }.toMutableMap()
+                var newShiftsCount = 0
+
+                messages.forEach { msgSummary ->
+                    val fullMsg = service.users().messages().get("me", msgSummary.id).execute()
+                    val parts = fullMsg.payload.parts.orEmpty()
+                    parts.forEach { part ->
+                        if (part.filename != null && part.filename.endsWith(".pdf", ignoreCase = true)) {
+                            val attachmentId = part.body.attachmentId
+                            if (attachmentId != null && part.filename !in importedFiles) {
+                                val attach = service.users().messages().attachments()
+                                    .get("me", msgSummary.id, attachmentId).execute()
+                                val bytes = attach.decodeData()
+                                val textContent = runCatching { String(bytes, Charsets.UTF_8) }.getOrDefault("")
+
+                                val parsed = parseTextOrPdf(textContent, part.filename)
+                                parsed.forEach { shift ->
+                                    val wasTheoreticalRest = isTheoreticalRestDay(shift.date, restReference)
+                                    if (wasTheoreticalRest && !shift.isLeaveOrRest) {
+                                        addHistory("Attenzione ${shift.date}: riposo 5+1 sostituito da turno da Gmail (${part.filename})")
+                                    }
+                                    map[shift.date] = shift
+                                    newShiftsCount++
+                                }
+                                markFileImported(part.filename)
+                                addHistory("Sincronizzato da Gmail: allegato ${part.filename} (${parsed.size} turni)")
+                            }
+                        }
+                    }
+                }
+
+                withContext(Dispatchers.Main) {
                     saveAllShifts(map.values.sortedBy { it.date })
-                    addHistory("Importato file $fileName: ${parsedShifts.size} turni caricati.")
-                    Toast.makeText(context, "Importati ${parsedShifts.size} turni e archiviato file", Toast.LENGTH_LONG).show()
-                } else {
-                    Toast.makeText(context, "Nessun turno riconosciuto nel file selezionato", Toast.LENGTH_LONG).show()
+                    isSyncingGmail = false
+                    Toast.makeText(context, "Sincronizzazione Gmail completata: $newShiftsCount turni aggiornati!", Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
-                Toast.makeText(context, "Errore nella lettura del file: ${e.message}", Toast.LENGTH_SHORT).show()
+                withContext(Dispatchers.Main) {
+                    isSyncingGmail = false
+                    Toast.makeText(context, "Errore durante la sincronizzazione Gmail: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -416,7 +464,7 @@ fun TurniSecurpolApp(context: Context) {
                     ) {
                         Text("Registro Storico Correzioni", style = MaterialTheme.typography.titleMedium)
                         if (historyLogs.isEmpty()) {
-                            Text("Nessuna modifica o importazione registrata finora.")
+                            Text("Nessuna modifica o sincronizzazione registrata finora.")
                         } else {
                             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(historyLogs) { h ->
@@ -440,7 +488,8 @@ fun TurniSecurpolApp(context: Context) {
                         shifts = shifts,
                         restReference = restReference,
                         colorForCategory = ::colorForCategory,
-                        onScanInbox = { runInboxFolderImport(showToastWhenEmpty = true) },
+                        isSyncing = isSyncingGmail,
+                        onSyncGmail = ::syncGmailDirectly,
                         onDayClick = { date ->
                             val existing = shifts.find { it.date == date }
                             if (existing != null) {
@@ -465,7 +514,50 @@ fun TurniSecurpolApp(context: Context) {
                         Modifier.padding(padding).padding(20.dp).fillMaxSize().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text("Configurazione Email & Cartella Mail", style = MaterialTheme.typography.headlineSmall)
+                        Text("Autenticazione & Sincronizzazione Gmail", style = MaterialTheme.typography.headlineSmall)
+
+                        if (googleAccount == null) {
+                            Button(
+                                onClick = ::requestGoogleSignIn,
+                                colors = ButtonDefaults.buttonColors(containerColor = Navy),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(Icons.Default.Login, contentDescription = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text("Connetti Account Google Gmail")
+                            }
+                        } else {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = CardDefaults.cardColors(containerColor = CardBg)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = Teal)
+                                    Spacer(Modifier.width(10.dp))
+                                    Column {
+                                        Text("Connesso come:", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                                        Text(googleAccount?.email ?: "", fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = ::syncGmailDirectly,
+                            enabled = googleAccount != null && !isSyncingGmail,
+                            colors = ButtonDefaults.buttonColors(containerColor = Teal),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Refresh, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (isSyncingGmail) "Sincronizzazione in corso..." else "Sincronizza Email Gmail Ora")
+                        }
+
+                        HorizontalDivider()
+                        Text("Configurazione Email Mittente & Ricevitore", style = MaterialTheme.typography.titleMedium)
 
                         OutlinedTextField(
                             value = emailDraft,
@@ -506,24 +598,7 @@ fun TurniSecurpolApp(context: Context) {
                         savedMessage?.let { Text(it, color = Teal, fontWeight = FontWeight.SemiBold) }
 
                         HorizontalDivider()
-                        Text("Cartella Importazione Automatica Mail", style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            "Cartella locale: ${inboxDir.absolutePath}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.Gray
-                        )
-                        Button(
-                            onClick = { runInboxFolderImport(showToastWhenEmpty = true) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Teal)
-                        ) {
-                            Icon(Icons.Default.FolderOpen, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Importa Ora da Cartella Mail")
-                        }
-
-                        HorizontalDivider()
                         Text("Ciclo Riposi (5 Lavoro + 1 Riposo)", style = MaterialTheme.typography.titleMedium)
-                        Text("Imposta una data di riposo certa per prevedere i riposi futuri e verificare quelli confermati o spostati.")
                         OutlinedTextField(
                             value = restRefStr,
                             onValueChange = { restRefStr = it },
@@ -542,49 +617,22 @@ fun TurniSecurpolApp(context: Context) {
                         }) { Text("Aggiorna Riferimento Riposi") }
 
                         HorizontalDivider()
-                        Text("Colori Calendario (Modificabili)", style = MaterialTheme.typography.titleMedium)
-
-                        ColorSelectorRow(
-                            title = "Mattine",
-                            selectedHex = morningColorHex,
-                            onSelect = {
-                                morningColorHex = it
-                                prefs.edit().putLong(KEY_COLOR_MORNING, it).apply()
-                            }
-                        )
-                        ColorSelectorRow(
-                            title = "Pomeriggi",
-                            selectedHex = afternoonColorHex,
-                            onSelect = {
-                                afternoonColorHex = it
-                                prefs.edit().putLong(KEY_COLOR_AFTERNOON, it).apply()
-                            }
-                        )
-                        ColorSelectorRow(
-                            title = "Notti",
-                            selectedHex = nightColorHex,
-                            onSelect = {
-                                nightColorHex = it
-                                prefs.edit().putLong(KEY_COLOR_NIGHT, it).apply()
-                            }
-                        )
-                        ColorSelectorRow(
-                            title = "Riposi / Permessi / Malattia",
-                            selectedHex = restColorHex,
-                            onSelect = {
-                                restColorHex = it
-                                prefs.edit().putLong(KEY_COLOR_REST, it).apply()
-                            }
-                        )
-
-                        HorizontalDivider()
-                        Button(
-                            onClick = { filePickerLauncher.launch("*/*") },
-                            colors = ButtonDefaults.buttonColors(containerColor = Navy)
-                        ) {
-                            Icon(Icons.Default.UploadFile, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Carica File Manuale")
+                        Text("Colori Calendario", style = MaterialTheme.typography.titleMedium)
+                        ColorSelectorRow("Mattine", morningColorHex) {
+                            morningColorHex = it
+                            prefs.edit().putLong(KEY_COLOR_MORNING, it).apply()
+                        }
+                        ColorSelectorRow("Pomeriggi", afternoonColorHex) {
+                            afternoonColorHex = it
+                            prefs.edit().putLong(KEY_COLOR_AFTERNOON, it).apply()
+                        }
+                        ColorSelectorRow("Notti", nightColorHex) {
+                            nightColorHex = it
+                            prefs.edit().putLong(KEY_COLOR_NIGHT, it).apply()
+                        }
+                        ColorSelectorRow("Riposi / Permessi / Malattia", restColorHex) {
+                            restColorHex = it
+                            prefs.edit().putLong(KEY_COLOR_REST, it).apply()
                         }
                     }
                 }
@@ -634,17 +682,14 @@ fun TurniSecurpolApp(context: Context) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text("Turni Registrati", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                OutlinedButton(onClick = { currentScreen = AppScreen.CALENDAR }) {
-                                    Icon(Icons.Default.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Calendario", fontSize = 12.sp)
-                                }
-                                OutlinedButton(onClick = { filePickerLauncher.launch("*/*") }) {
-                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Importa", fontSize = 12.sp)
-                                }
+                            Button(
+                                onClick = ::syncGmailDirectly,
+                                enabled = googleAccount != null && !isSyncingGmail,
+                                colors = ButtonDefaults.buttonColors(containerColor = Teal)
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Sincronizza Gmail", fontSize = 12.sp)
                             }
                         }
 
@@ -654,7 +699,7 @@ fun TurniSecurpolApp(context: Context) {
                                     Text("Nessun turno registrato per questo mese.", fontWeight = FontWeight.SemiBold)
                                     Spacer(Modifier.height(4.dp))
                                     Text(
-                                        "Usa '+' per aggiungere un turno, apri il Calendario o importa da file/cartella mail.",
+                                        "Premi 'Sincronizza Gmail' o '+' per inserire i turni.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.Gray
                                     )
@@ -709,13 +754,13 @@ fun TurniSecurpolApp(context: Context) {
                                             }
 
                                             if (isTheoreticalRest && !shift.isLeaveOrRest) {
-                                                Text("⚠️ Riposo teorico 5+1 non confermato (turno presente)", style = MaterialTheme.typography.labelSmall, color = WarningRed)
+                                                Text("⚠️ Riposo teorico 5+1 sostituito da turno", style = MaterialTheme.typography.labelSmall, color = WarningRed)
                                             } else if (isTheoreticalRest) {
-                                                Text("✓ Riposo teorico / confermato da ciclo 5+1", style = MaterialTheme.typography.labelSmall, color = Teal)
+                                                Text("✓ Riposo teorico confermato da ciclo 5+1", style = MaterialTheme.typography.labelSmall, color = Teal)
                                             }
 
                                             shift.pdfName?.let {
-                                                Text("Archiviato in locale: $it", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
+                                                Text("Fonte: $it", style = MaterialTheme.typography.labelSmall, color = Color.Gray)
                                             }
                                         }
                                     }
@@ -759,13 +804,13 @@ fun CalendarPanel(
     shifts: List<Shift>,
     restReference: LocalDate,
     colorForCategory: (DayCategory) -> Color,
-    onScanInbox: () -> Unit,
+    isSyncing: Boolean,
+    onSyncGmail: () -> Unit,
     onDayClick: (LocalDate) -> Unit
 ) {
     val shiftsByDate = remember(shifts) { shifts.associateBy { it.date } }
     val firstOfMonth = shownMonth.atDay(1)
     val daysInMonth = shownMonth.lengthOfMonth()
-    // Lunedì = 0 ... Domenica = 6
     val leadingEmptyDays = (firstOfMonth.dayOfWeek.value - 1).coerceAtLeast(0)
 
     Column(
@@ -789,7 +834,6 @@ fun CalendarPanel(
             }
         }
 
-        // Legenda colori
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
@@ -800,7 +844,6 @@ fun CalendarPanel(
             LegendChip("Riposo/Perm.", colorForCategory(DayCategory.REST_OR_LEAVE))
         }
 
-        // Intestazione giorni settimana
         Row(Modifier.fillMaxWidth()) {
             listOf("LUN", "MAR", "MER", "GIO", "VEN", "SAB", "DOM").forEach { d ->
                 Text(
@@ -898,18 +941,18 @@ fun CalendarPanel(
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Previsione Riposi (Ciclo 5+1)", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
                 Text(
-                    "• '5+1?' indica un giorno di riposo previsto dal ciclo 5 lavoro + 1 riposo.",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                Text(
-                    "• Se in quel giorno compare un turno o una modifica, il bordo rosso segnala la variazione rispetto alla previsione.",
+                    "• '5+1?' segnala i giorni di riposo teorici.",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Spacer(Modifier.height(4.dp))
-                OutlinedButton(onClick = onScanInbox) {
-                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                Button(
+                    onClick = onSyncGmail,
+                    enabled = !isSyncing,
+                    colors = ButtonDefaults.buttonColors(containerColor = Teal)
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Verifica nuove mail in cartella", fontSize = 12.sp)
+                    Text(if (isSyncing) "Sincronizzando..." else "Sincronizza Gmail Ora", fontSize = 12.sp)
                 }
             }
         }
@@ -1064,41 +1107,6 @@ fun isTheoreticalRestDay(date: LocalDate, referenceRestDate: LocalDate): Boolean
     val daysBetween = ChronoUnit.DAYS.between(referenceRestDate, date)
     val rem = daysBetween % 6
     return if (rem >= 0) rem == 0L else rem == -5L || rem == 0L
-}
-
-fun extractTextFromUri(context: Context, uri: Uri): String {
-    return try {
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } ?: ""
-    } catch (e: Exception) {
-        ""
-    }
-}
-
-fun savePdfLocally(context: Context, uri: Uri, fileName: String) {
-    val archiveDir = File(context.filesDir, "pdf_archive")
-    if (!archiveDir.exists()) archiveDir.mkdirs()
-    val destFile = File(archiveDir, fileName)
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        FileOutputStream(destFile).use { output ->
-            input.copyTo(output)
-        }
-    }
-}
-
-fun getFileName(context: Context, uri: Uri): String? {
-    var result: String? = null
-    if (uri.scheme == "content") {
-        val cursor = context.contentResolver.query(uri, null, null, null, null)
-        cursor?.use { c ->
-            if (c.moveToFirst()) {
-                val index = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (index != -1) result = c.getString(index)
-            }
-        }
-    }
-    return result ?: uri.path?.let { File(it).name }
 }
 
 fun parseTextOrPdf(rawText: String, fileName: String): List<Shift> {
