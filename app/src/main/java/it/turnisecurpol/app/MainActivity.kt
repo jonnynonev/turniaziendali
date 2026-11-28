@@ -27,14 +27,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.tomroush.pdfbox.android.PDFBoxResourceLoader
-import com.tomroush.pdfbox.pdmodel.PDDocument
-import com.tomroush.pdfbox.text.PDFTextStripper
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.YearMonth
@@ -138,7 +134,6 @@ data class HistoryEntry(val timestamp: String, val description: String)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        PDFBoxResourceLoader.init(applicationContext)
         setContent { TurniSecurpolApp(applicationContext) }
     }
 }
@@ -195,13 +190,13 @@ fun TurniSecurpolApp(context: Context) {
                     val map = shifts.associateBy { it.date }.toMutableMap()
                     parsedShifts.forEach { map[it.date] = it }
                     saveAllShifts(map.values.sortedBy { it.date })
-                    addHistory("Importato PDF ${fileName}: ${parsedShifts.size} turni caricati.")
-                    Toast.makeText(context, "Importati ${parsedShifts.size} turni e archiviato PDF", Toast.LENGTH_LONG).show()
+                    addHistory("Importato file $fileName: ${parsedShifts.size} turni caricati.")
+                    Toast.makeText(context, "Importati ${parsedShifts.size} turni e archiviato file", Toast.LENGTH_LONG).show()
                 } else {
-                    Toast.makeText(context, "Nessun turno estratto dal PDF selezionato", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "Nessun turno riconosciuto nel file selezionato", Toast.LENGTH_LONG).show()
                 }
             } catch (e: Exception) {
-                Toast.makeText(context, "Errore nella lettura del PDF: ${e.message}", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Errore nella lettura del file: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -306,7 +301,7 @@ fun TurniSecurpolApp(context: Context) {
 
                         if (savedMessage) Text("Indirizzo salvato: $senderEmail", color = Teal)
 
-                        Divider()
+                        HorizontalDivider()
                         Text("Ciclo Riposi (5 Lavoro + 1 Riposo)", style = MaterialTheme.typography.titleMedium)
                         Text("Imposta una data di riposo certa per calcolare i riposi teorici ciclici.")
                         OutlinedTextField(
@@ -326,15 +321,15 @@ fun TurniSecurpolApp(context: Context) {
                             }
                         }) { Text("Aggiorna Riferimento Riposi") }
 
-                        Divider()
-                        Text("Strumenti & Importazione Manuale PDF", style = MaterialTheme.typography.titleMedium)
+                        HorizontalDivider()
+                        Text("Strumenti & Importazione Manuale File", style = MaterialTheme.typography.titleMedium)
                         Button(
-                            onClick = { filePickerLauncher.launch("application/pdf") },
+                            onClick = { filePickerLauncher.launch("*/*") },
                             colors = ButtonDefaults.buttonColors(containerColor = Navy)
                         ) {
                             Icon(Icons.Default.UploadFile, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
-                            Text("Carica File PDF Turni")
+                            Text("Carica File Turni")
                         }
                     }
                 }
@@ -369,10 +364,10 @@ fun TurniSecurpolApp(context: Context) {
 
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text("Turni Registrati", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            OutlinedButton(onClick = { filePickerLauncher.launch("application/pdf") }) {
+                            OutlinedButton(onClick = { filePickerLauncher.launch("*/*") }) {
                                 Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Importa PDF", fontSize = 12.sp)
+                                Text("Importa File", fontSize = 12.sp)
                             }
                         }
 
@@ -381,7 +376,7 @@ fun TurniSecurpolApp(context: Context) {
                                 Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                     Text("Nessun turno registrato per questo mese.", fontWeight = FontWeight.SemiBold)
                                     Spacer(Modifier.height(4.dp))
-                                    Text("Usa il tasto '+' in basso per aggiungere un turno o premi 'Importa PDF'.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                    Text("Usa il tasto '+' in basso per aggiungere un turno o premi 'Importa File'.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                                 }
                             }
                         } else {
@@ -398,7 +393,7 @@ fun TurniSecurpolApp(context: Context) {
                                         Column(Modifier.padding(12.dp)) {
                                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                                 Text(
-                                                    "${shift.date.format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy", Locale.ITALIAN))}",
+                                                    shift.date.format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy", Locale.ITALIAN)),
                                                     style = MaterialTheme.typography.titleMedium,
                                                     fontWeight = FontWeight.Bold
                                                 )
@@ -544,13 +539,13 @@ fun isTheoreticalRestDay(date: LocalDate, referenceRestDate: LocalDate): Boolean
 }
 
 fun extractTextFromUri(context: Context, uri: Uri): String {
-    return context.contentResolver.openInputStream(uri)?.use { stream ->
-        val doc = PDDocument.load(stream)
-        val stripper = PDFTextStripper()
-        val text = stripper.getText(doc)
-        doc.close()
-        text
-    } ?: ""
+    return try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } ?: ""
+    } catch (e: Exception) {
+        ""
+    }
 }
 
 fun savePdfLocally(context: Context, uri: Uri, fileName: String) {
