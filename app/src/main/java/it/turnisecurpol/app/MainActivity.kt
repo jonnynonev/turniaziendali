@@ -49,6 +49,8 @@ import com.google.api.client.json.gson.GsonFactory
 import com.google.api.services.gmail.Gmail
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
+import com.google.api.services.gmail.model.MessagePart
 import com.google.api.services.gmail.GmailScopes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -211,7 +213,20 @@ private enum class AppScreen {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { TurniSecurpolApp(applicationContext, this) }
+
+        PDFBoxResourceLoader.init(applicationContext)
+
+        setContent {
+            TurniSecurpolApp(applicationContext, this)
+        }
+    }
+}
+
+private fun extractPdfText(bytes: ByteArray): String {
+    return ByteArrayInputStream(bytes).use { input ->
+        PDDocument.load(input).use { document ->
+            PDFTextStripper().getText(document)
+        }
     }
 }
 
@@ -307,6 +322,20 @@ fun TurniSecurpolApp(context: Context, activity: ComponentActivity) {
         prefs.edit().putString(KEY_IMPORTED_FILES_JSON, JSONArray(updated).toString()).apply()
     }
 
+    fun collectPdfParts(part: MessagePart): List<MessagePart> {
+    val result = mutableListOf<MessagePart>()
+
+    if (part.filename?.endsWith(".pdf", ignoreCase = true) == true) {
+        result.add(part)
+    }
+
+    part.parts.orEmpty().forEach { child ->
+        result.addAll(collectPdfParts(child))
+    }
+
+    return result
+}
+    
     fun syncGmailDirectly() {
         val acct = googleAccount
         if (acct == null) {
@@ -345,7 +374,7 @@ fun TurniSecurpolApp(context: Context, activity: ComponentActivity) {
 
                 messages.forEach { msgSummary ->
                     val fullMsg = service.users().messages().get("me", msgSummary.id).execute()
-                    val parts = fullMsg.payload.parts.orEmpty()
+                    val parts = collectPdfParts(fullMsg.payload)
                     parts.forEach { part ->
                         if (part.filename != null && part.filename.endsWith(".pdf", ignoreCase = true)) {
                             val attachmentId = part.body.attachmentId
@@ -353,7 +382,8 @@ fun TurniSecurpolApp(context: Context, activity: ComponentActivity) {
                                 val attach = service.users().messages().attachments()
                                     .get("me", msgSummary.id, attachmentId).execute()
                                 val bytes = attach.decodeData()
-                                val textContent = runCatching { String(bytes, Charsets.UTF_8) }.getOrDefault("")
+                                val textContent = runCatching { extractPdfText(bytes) }.getOrDefault("")
+                                addHistory("TESTO PDF ${part.filename}: ${textContent.take(3000)}")
 
                                 val parsed = parseTextOrPdf(textContent, part.filename)
                                 parsed.forEach { shift ->
@@ -361,10 +391,34 @@ fun TurniSecurpolApp(context: Context, activity: ComponentActivity) {
                                     if (wasTheoreticalRest && !shift.isLeaveOrRest) {
                                         addHistory("Attenzione ${shift.date}: riposo 5+1 sostituito da turno da Gmail (${part.filename})")
                                     }
-                                    map[shift.date] = shift
+                                    val existing = map[shift.date]
+
+                                    val mergedShift = when {
+                                        existing == null -> shift
+
+                                        existing.isLeaveOrRest && !shift.isLeaveOrRest -> shift
+    
+                                        !existing.isLeaveOrRest && !shift.isLeaveOrRest -> {
+                                            existing.copy(
+                                                segments = (existing.segments + shift.segments).distinct(),
+                                                pdfName = shift.pdfName ?: existing.pdfName,
+                                                dateMismatchWarning = shift.dateMismatchWarning ?: existing.dateMismatchWarning,
+                                                isRestDay = false,
+                                                dayType = "TURNO"
+                                            )
+                                    }
+
+                                    else -> shift
+                                }
+
+                                    map[shift.date] = mergedShift
                                     newShiftsCount++
                                 }
+                                if (parsed.isNotEmpty()) {
                                 markFileImported(part.filename)
+                                } else {
+                                addHistory("Attenzione: nessun turno riconosciuto nel PDF ${part.filename}. Allegato non contrassegnato come importato.")
+                        }
                                 addHistory("Sincronizzato da Gmail: allegato ${part.filename} (${parsed.size} turni)")
                             }
                         }
