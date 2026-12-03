@@ -81,6 +81,7 @@ private const val KEY_REST_REF = "rest_reference_date"
 private const val KEY_SHIFTS_JSON = "shifts_data_json"
 private const val KEY_HISTORY_JSON = "history_data_json"
 private const val KEY_IMPORTED_FILES_JSON = "imported_inbox_files_json"
+private const val KEY_PDF_FOLDER_URI = "pdf_folder_uri"
 
 private const val KEY_COLOR_MORNING = "color_morning"
 private const val KEY_COLOR_AFTERNOON = "color_afternoon"
@@ -249,6 +250,9 @@ fun TurniSecurpolApp(context: Context, activity: ComponentActivity) {
     var savedMessage by remember { mutableStateOf<String?>(null) }
     var googleAccount by remember { mutableStateOf<GoogleSignInAccount?>(GoogleSignIn.getLastSignedInAccount(context)) }
     var isSyncingGmail by remember { mutableStateOf(false) }
+    var pdfFolderUri by remember {
+    mutableStateOf(prefs.getString(KEY_PDF_FOLDER_URI, null))
+}
 
     var restRefStr by remember { mutableStateOf(prefs.getString(KEY_REST_REF, "2026-11-29") ?: "2026-11-29") }
     var restReference by remember {
@@ -286,6 +290,25 @@ fun TurniSecurpolApp(context: Context, activity: ComponentActivity) {
         }
     }
 
+    val pdfFolderPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocumentTree()
+) { uri ->
+    if (uri != null) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, flags)
+        }.onSuccess {
+            pdfFolderUri = uri.toString()
+            prefs.edit().putString(KEY_PDF_FOLDER_URI, uri.toString()).apply()
+            Toast.makeText(context, "Cartella PDF salvata correttamente", Toast.LENGTH_LONG).show()
+        }.onFailure {
+            Toast.makeText(context, "Errore nel salvataggio della cartella: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+}
+    
     fun requestGoogleSignIn() {
         val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
             .requestEmail()
@@ -612,6 +635,25 @@ fun TurniSecurpolApp(context: Context, activity: ComponentActivity) {
                             Text(if (isSyncingGmail) "Sincronizzazione in corso..." else "Sincronizza Email Gmail Ora")
                         }
 
+                        Button(
+                            onClick = { pdfFolderPickerLauncher.launch(null) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Navy),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Scegli cartella PDF")
+                        }
+
+                        Text(
+                            text = if (pdfFolderUri != null)
+                                "Cartella PDF selezionata"
+                            else
+                        "Nessuna cartella PDF selezionata",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (pdfFolderUri != null) Teal else Color.Gray
+                        )
+                        
                         HorizontalDivider()
                         Text("Configurazione Email Mittente & Ricevitore", style = MaterialTheme.typography.titleMedium)
 
