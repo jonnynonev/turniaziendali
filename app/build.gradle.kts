@@ -70,4 +70,7 @@ dependencies {
 
     // Coroutines per chiamate di rete in background
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // Lettura del testo contenuto nei PDF
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
 }
